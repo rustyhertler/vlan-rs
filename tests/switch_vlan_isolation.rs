@@ -699,3 +699,89 @@ mod loop_guard_test_helpers {
         bytes
     }
 }
+
+const fn host(n: u8) -> [u8; 6] {
+    [0x00, 0x00, 0x00, 0x00, 0x01, n]
+}
+
+#[test]
+fn mac_table_has_a_default_cap() {
+    let switch = Switch::new();
+    assert_eq!(
+        switch.mac_table_capacity(),
+        vlan_rs::switch::DEFAULT_MAC_TABLE_CAPACITY
+    );
+    assert_eq!(switch.mac_table_len(), 0);
+    assert_eq!(switch.mac_learns_refused(), 0);
+}
+
+#[test]
+fn a_full_mac_table_refuses_new_macs_but_still_forwards_their_frames() {
+    let mut switch = two_vlans();
+    switch.set_mac_table_capacity(2);
+    switch
+        .forward(PORT1, &frame(BROADCAST, host(1)), now())
+        .unwrap();
+    switch
+        .forward(PORT1, &frame(BROADCAST, host(2)), now())
+        .unwrap();
+    assert_eq!(switch.mac_table_len(), 2);
+
+    // A third MAC isn't learned, but its frame is still flooded normally.
+    let deliveries = switch
+        .forward(PORT1, &frame(BROADCAST, host(3)), now())
+        .unwrap();
+    assert_eq!(ports_of(&deliveries), vec![PORT2]);
+    assert_eq!(switch.mac_table_len(), 2);
+    assert_eq!(switch.mac_learns_refused(), 1);
+
+    // ...so a frame addressed to it floods instead of resolving to PORT1.
+    let deliveries = switch
+        .forward(PORT2, &frame(host(3), HOST_B), now())
+        .unwrap();
+    assert_eq!(ports_of(&deliveries), vec![PORT1]);
+    assert_eq!(switch.mac_learns_refused(), 2, "HOST_B was refused too");
+
+    // Already-learned MACs still resolve directly.
+    let deliveries = switch
+        .forward(PORT2, &frame(host(1), HOST_B), now())
+        .unwrap();
+    assert_eq!(ports_of(&deliveries), vec![PORT1]);
+}
+
+#[test]
+fn a_full_mac_table_still_lets_a_known_mac_move_ports() {
+    let mut switch = two_vlans();
+    switch.set_mac_table_capacity(1);
+    switch
+        .forward(PORT1, &frame(BROADCAST, HOST_A), now())
+        .unwrap();
+    // HOST_A moves to PORT2: an update, not a new entry, so it's allowed.
+    switch
+        .forward(PORT2, &frame(BROADCAST, HOST_A), now())
+        .unwrap();
+    assert_eq!(switch.mac_learns_refused(), 0);
+    let deliveries = switch
+        .forward(PORT1, &frame(HOST_A, host(9)), now())
+        .unwrap();
+    assert_eq!(ports_of(&deliveries), vec![PORT2]);
+}
+
+#[test]
+fn aging_frees_room_in_a_full_mac_table() {
+    use std::time::Duration;
+
+    let mut switch = two_vlans();
+    switch.set_mac_table_capacity(1);
+    let t0 = now();
+    switch
+        .forward(PORT1, &frame(BROADCAST, HOST_A), t0)
+        .unwrap();
+    let t1 = t0 + Duration::from_secs(301);
+    assert_eq!(switch.age_out(Duration::from_secs(300), t1), 1);
+    switch
+        .forward(PORT2, &frame(BROADCAST, HOST_B), t1)
+        .unwrap();
+    assert_eq!(switch.mac_table_len(), 1);
+    assert_eq!(switch.mac_learns_refused(), 0);
+}

@@ -106,6 +106,35 @@ impl Switch {
         self.mac_table.evict_older_than(max_age, now)
     }
 
+    /// How many learned MAC entries the table currently holds.
+    #[must_use]
+    pub fn mac_table_len(&self) -> usize {
+        self.mac_table.len()
+    }
+
+    /// The most MAC entries the table will hold before it stops learning
+    /// new ones — [`DEFAULT_MAC_TABLE_CAPACITY`](super::DEFAULT_MAC_TABLE_CAPACITY) unless changed with
+    /// [`Switch::set_mac_table_capacity`].
+    #[must_use]
+    pub fn mac_table_capacity(&self) -> usize {
+        self.mac_table.capacity()
+    }
+
+    /// Changes the MAC table's cap. Shrinking it below the current size
+    /// evicts nothing; the table just learns no new MACs until aging (or
+    /// port removal) brings it back under.
+    pub fn set_mac_table_capacity(&mut self, capacity: usize) {
+        self.mac_table.set_capacity(capacity);
+    }
+
+    /// How many times a new source MAC wasn't learned because the table
+    /// was full. Steady growth here means the cap is too small for the
+    /// network, or someone is flooding fake source MACs.
+    #[must_use]
+    pub fn mac_learns_refused(&self) -> u64 {
+        self.mac_table.refused()
+    }
+
     /// This switch instance's loop-guard probe identity. The caller is
     /// expected to broadcast [`Switch::build_loop_probe`]'s bytes out
     /// every port periodically; if one ever comes back on a port,
@@ -276,7 +305,9 @@ impl Switch {
         // side effect, also keeps a later multicast/broadcast *destination*
         // lookup from ever matching a learned unicast entry.
         if !is_group_address(frame.src) {
-            self.mac_table.learn(vlan, frame.src, ingress, now);
+            // A full table refuses new MACs (counted in
+            // `mac_learns_refused`); the frame is still forwarded normally.
+            let _ = self.mac_table.learn(vlan, frame.src, ingress, now);
         }
 
         let egress_ports = if frame.dst == BROADCAST {
