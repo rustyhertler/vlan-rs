@@ -11,4 +11,5 @@ pub mod daemon;
 pub mod dashboard;
 pub mod frame;
 pub mod io;
+pub(crate) mod log_limit;
 pub mod switch;
