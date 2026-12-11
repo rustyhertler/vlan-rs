@@ -59,7 +59,11 @@ tests).
   → PortId` table, scoped per VLAN so a lookup in one VLAN can never
   resolve into another. Entries age out (`Switch::age_out`) if not
   *re-learned* within `MAC_MAX_AGE` (300s) — a lookup as a destination
-  never refreshes an entry, matching real hardware.
+  never refreshes an entry, matching real hardware. The table is capped
+  (`DEFAULT_MAC_TABLE_CAPACITY`, 16,384 entries) so a MAC-flooding host
+  can't grow it without limit; when full, new MACs aren't learned (their
+  frames flood like any unknown destination), known ones still refresh
+  and move, and refusals are counted (`Switch::mac_learns_refused`).
 - **Access and trunk ports** (`src/switch/port.rs`) — `PortMode::Access`
   (one untagged VLAN) or `PortMode::Trunk` (a tagged `allowed` set plus an
   optional untagged `native` VLAN). A tagged frame on an access port, or an

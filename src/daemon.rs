@@ -531,4 +531,10 @@ fn dump_counters(switch: &Switch) {
             c.frames_in, c.bytes_in, c.frames_out, c.bytes_out
         );
     }
+    eprintln!(
+        "mac table: {}/{} entries, {} learn(s) refused while full",
+        switch.mac_table_len(),
+        switch.mac_table_capacity(),
+        switch.mac_learns_refused()
+    );
 }
