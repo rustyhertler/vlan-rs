@@ -136,16 +136,20 @@ for a lightweight self-loop guard, not full spanning tree.
 Opt-in via `--dashboard <bind-addr>` (e.g. `--dashboard 127.0.0.1:8080`).
 `GET /api/counters` serves the same per-port/VLAN counters `SIGUSR1`
 already dumps, plus each port's live mode (access/trunk, VLAN
-membership), as JSON; `GET /` serves a small auto-refreshing HTML page —
-vanilla JS, no build step. Hand-rolled HTTP, not a framework: no
+membership), as JSON; `GET /metrics` serves the same data in Prometheus
+text format (`vlanrs_port_frames_total`, `vlanrs_port_bytes_total`,
+`vlanrs_port_drops_total`, `vlanrs_port_blocked`, `vlanrs_port_info`,
+`vlanrs_vlan_frames_total`, `vlanrs_vlan_bytes_total`); `GET /` serves a
+small auto-refreshing HTML page — vanilla JS, no build step. Hand-rolled HTTP, not a framework: no
 keep-alive, no chunked encoding, no header parsing beyond the request
 line, `Connection: close` on every response. The only new dependency
 surface is two extra `tokio` features (`net`, `io-util`).
 
 `Switch` is owned by `daemon::run`'s single `select!` loop and never
 shared behind a lock, so a dashboard connection can't read it directly.
-Instead, a request for `/api/counters` sends a `oneshot` reply channel
-through an `mpsc` queue into that loop:
+Instead, a request for `/api/counters` or `/metrics` sends the format it
+wants (`dashboard::Snapshot`) and a `oneshot` reply channel through an
+`mpsc` queue into that loop:
 
 ```mermaid
 sequenceDiagram
@@ -157,7 +161,7 @@ sequenceDiagram
     Browser->>Conn: GET /api/counters
     Conn->>RunLoop: oneshot reply channel (String) via mpsc
     RunLoop->>Switch: counters + mode + blocked, per port
-    RunLoop->>RunLoop: dashboard::render_counters_json(&switch)
+    RunLoop->>RunLoop: dashboard::render(snapshot, &switch)
     RunLoop-->>Conn: JSON string (oneshot reply)
     Conn-->>Browser: 200 application/json
 ```

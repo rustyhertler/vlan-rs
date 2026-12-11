@@ -273,7 +273,8 @@ pub async fn run_from_config(path: PathBuf, dashboard_addr: Option<SocketAddr>) 
 ///
 /// `dashboard_addr`, if given, binds a read-only HTTP counters page
 /// (`dashboard::serve`) alongside the forwarding loop. That listener task
-/// never holds a reference to `switch` — a request for `/api/counters`
+/// never holds a reference to `switch` — a request for `/api/counters` or
+/// `/metrics`
 /// hands a reply channel through `counters_tx` into this function's own
 /// `select!` loop instead, the one place allowed to touch `switch` (see
 /// above). `counters_tx` is created unconditionally and kept alive for
@@ -312,7 +313,8 @@ pub async fn run(
     let mut loop_probe = tokio::time::interval(LOOP_PROBE_INTERVAL);
     loop_probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let (counters_tx, mut counters_rx) = mpsc::unbounded_channel::<oneshot::Sender<String>>();
+    let (counters_tx, mut counters_rx) =
+        mpsc::unbounded_channel::<(dashboard::Snapshot, oneshot::Sender<String>)>();
     if let Some(addr) = dashboard_addr {
         let listener = TcpListener::bind(addr).await?;
         eprintln!("dashboard: listening on http://{addr}");
@@ -370,12 +372,13 @@ pub async fn run(
                     }
                 }
             }
-            Some(reply_tx) = counters_rx.recv() => {
+            Some((snapshot, reply_tx)) = counters_rx.recv() => {
                 // The reply side of a dashboard request for /api/counters
+                // or /metrics
                 // (see this function's doc comment) — a dropped receiver
                 // just means the client disconnected before this reply
                 // was ready, not this loop's problem.
-                let _ = reply_tx.send(dashboard::render_counters_json(&switch));
+                let _ = reply_tx.send(dashboard::render(snapshot, &switch));
             }
         }
     }

@@ -52,6 +52,31 @@ const DRAIN_MAX_BYTES: usize = 64 * 1024;
 
 const INDEX_HTML: &str = include_str!("dashboard/index.html");
 
+/// What a dashboard connection is asking the forwarding loop to render.
+/// The connection can't read `Switch` itself (see [`serve`]), so it names
+/// the format it wants and the loop renders it with [`render`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Snapshot {
+    /// [`render_counters_json`], for `GET /api/counters`.
+    CountersJson,
+    /// [`render_prometheus_metrics`], for `GET /metrics`.
+    PrometheusMetrics,
+}
+
+/// How a connection reaches the forwarding loop: which [`Snapshot`] it
+/// wants, and where to send the rendered body.
+pub type SnapshotSender = mpsc::UnboundedSender<(Snapshot, oneshot::Sender<String>)>;
+
+/// Renders `snapshot` against `switch` — called from the one task that
+/// owns `switch`.
+#[must_use]
+pub fn render(snapshot: Snapshot, switch: &Switch) -> String {
+    match snapshot {
+        Snapshot::CountersJson => render_counters_json(switch),
+        Snapshot::PrometheusMetrics => render_prometheus_metrics(switch),
+    }
+}
+
 /// Accepts connections on `listener` forever, one spawned task per
 /// connection. `counters_tx` is how a connection reaches the switch:
 /// `daemon::run`'s `select!` loop is the only thing allowed to touch
@@ -63,10 +88,7 @@ const INDEX_HTML: &str = include_str!("dashboard/index.html");
 /// Returns an error only if `listener.accept()` itself fails (e.g. the
 /// process is out of file descriptors) — a single connection's own I/O
 /// errors are logged and don't end the accept loop.
-pub async fn serve(
-    listener: TcpListener,
-    counters_tx: mpsc::UnboundedSender<oneshot::Sender<String>>,
-) -> io::Result<()> {
+pub async fn serve(listener: TcpListener, counters_tx: SnapshotSender) -> io::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
         let counters_tx = counters_tx.clone();
@@ -78,10 +100,7 @@ pub async fn serve(
     }
 }
 
-async fn handle_connection(
-    mut stream: TcpStream,
-    counters_tx: mpsc::UnboundedSender<oneshot::Sender<String>>,
-) -> io::Result<()> {
+async fn handle_connection(mut stream: TcpStream, counters_tx: SnapshotSender) -> io::Result<()> {
     let line = tokio::time::timeout(REQUEST_READ_TIMEOUT, read_request_line(&mut stream))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "request timed out"))??;
@@ -91,10 +110,18 @@ async fn handle_connection(
 
     let (status, content_type, body) = match (method, path) {
         ("GET", "/") => ("200 OK", "text/html; charset=utf-8", INDEX_HTML.to_string()),
-        ("GET", "/api/counters") => match request_counters_json(&counters_tx).await {
-            Some(json) => ("200 OK", "application/json", json),
-            None => server_error(),
-        },
+        ("GET", "/api/counters") => {
+            match request_snapshot(&counters_tx, Snapshot::CountersJson).await {
+                Some(json) => ("200 OK", "application/json", json),
+                None => server_error(),
+            }
+        }
+        ("GET", "/metrics") => {
+            match request_snapshot(&counters_tx, Snapshot::PrometheusMetrics).await {
+                Some(text) => ("200 OK", PROMETHEUS_CONTENT_TYPE, text),
+                None => server_error(),
+            }
+        }
         ("GET", _) => ("404 Not Found", "text/plain", "not found".to_string()),
         _ => (
             "405 Method Not Allowed",
@@ -158,11 +185,9 @@ async fn drain_request_body(stream: &mut TcpStream) {
     }
 }
 
-async fn request_counters_json(
-    counters_tx: &mpsc::UnboundedSender<oneshot::Sender<String>>,
-) -> Option<String> {
+async fn request_snapshot(counters_tx: &SnapshotSender, snapshot: Snapshot) -> Option<String> {
     let (reply_tx, reply_rx) = oneshot::channel();
-    counters_tx.send(reply_tx).ok()?;
+    counters_tx.send((snapshot, reply_tx)).ok()?;
     reply_rx.await.ok()
 }
 
@@ -273,4 +298,179 @@ fn write_vlan(out: &mut String, vlan: u16, c: &Counters) {
         r#"{{"vlan":{vlan},"frames_in":"{}","bytes_in":"{}","frames_out":"{}","bytes_out":"{}"}}"#,
         c.frames_in, c.bytes_in, c.frames_out, c.bytes_out
     );
+}
+
+/// Prometheus text exposition format, version 0.0.4.
+const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Renders the same per-port and per-VLAN counters as
+/// [`render_counters_json`] in Prometheus text exposition format, for
+/// `GET /metrics`. Counters are `_total` counters labelled by `port` (the
+/// numeric port id) or `vlan`, and `direction="in"|"out"` where it
+/// applies; `vlanrs_port_blocked` is a 0/1 gauge and `vlanrs_port_info`
+/// carries each port's mode as a label.
+///
+/// Port ids are renumbered on every `SIGHUP` reload, and every counter
+/// resets with it. Prometheus's `rate()` handles a counter reset, but a
+/// series for an old port id simply stops, and the new id starts a new
+/// series.
+///
+/// Every label value is a number or one of a fixed set of literals, so no
+/// escaping is needed.
+#[must_use]
+pub fn render_prometheus_metrics(switch: &Switch) -> String {
+    let mut ports: Vec<_> = switch
+        .port_ids()
+        .filter_map(|p| {
+            switch
+                .port_snapshot(p)
+                .map(|(c, blocked, mode)| (p.0, c, blocked, mode))
+        })
+        .collect();
+    ports.sort_by_key(|(p, ..)| *p);
+
+    let mut vlans: Vec<_> = switch.all_vlan_counters().collect();
+    vlans.sort_by_key(|(v, _)| *v);
+
+    let mut out = String::new();
+    write_port_metrics(&mut out, &ports);
+    write_vlan_metrics(&mut out, &vlans);
+    out
+}
+
+fn write_port_metrics(out: &mut String, ports: &[(u32, Counters, bool, PortMode)]) {
+    metric_header(
+        out,
+        "vlanrs_port_frames_total",
+        "counter",
+        "Frames received (in) or sent (out) on a port.",
+    );
+    for (port, c, ..) in ports {
+        write_in_out(
+            out,
+            "vlanrs_port_frames_total",
+            "port",
+            *port,
+            c.frames_in,
+            c.frames_out,
+        );
+    }
+    metric_header(
+        out,
+        "vlanrs_port_bytes_total",
+        "counter",
+        "Bytes received (in) or sent (out) on a port, as encoded on the wire.",
+    );
+    for (port, c, ..) in ports {
+        write_in_out(
+            out,
+            "vlanrs_port_bytes_total",
+            "port",
+            *port,
+            c.bytes_in,
+            c.bytes_out,
+        );
+    }
+    metric_header(
+        out,
+        "vlanrs_port_drops_total",
+        "counter",
+        "Frames rejected at ingress for a VLAN/tagging policy violation or a blocked port.",
+    );
+    for (port, c, ..) in ports {
+        let _ = writeln!(
+            out,
+            r#"vlanrs_port_drops_total{{port="{port}"}} {}"#,
+            c.drops
+        );
+    }
+    metric_header(
+        out,
+        "vlanrs_port_blocked",
+        "gauge",
+        "1 if the loop guard has blocked the port, else 0.",
+    );
+    for (port, _, blocked, _) in ports {
+        let _ = writeln!(
+            out,
+            r#"vlanrs_port_blocked{{port="{port}"}} {}"#,
+            u8::from(*blocked)
+        );
+    }
+    metric_header(
+        out,
+        "vlanrs_port_info",
+        "gauge",
+        "Always 1; labels describe the port's VLAN mode.",
+    );
+    for (port, _, _, mode) in ports {
+        let _ = match mode {
+            PortMode::Access { vlan } => writeln!(
+                out,
+                r#"vlanrs_port_info{{port="{port}",mode="access",vlan="{vlan}"}} 1"#
+            ),
+            PortMode::Trunk { native, .. } => writeln!(
+                out,
+                r#"vlanrs_port_info{{port="{port}",mode="trunk",native_vlan="{}"}} 1"#,
+                native.map_or_else(String::new, |v| v.to_string())
+            ),
+        };
+    }
+}
+
+fn write_vlan_metrics(out: &mut String, vlans: &[(u16, Counters)]) {
+    metric_header(
+        out,
+        "vlanrs_vlan_frames_total",
+        "counter",
+        "Frames that entered (in) or left (out) the switch in a VLAN.",
+    );
+    for (vlan, c) in vlans {
+        write_in_out(
+            out,
+            "vlanrs_vlan_frames_total",
+            "vlan",
+            *vlan,
+            c.frames_in,
+            c.frames_out,
+        );
+    }
+    metric_header(
+        out,
+        "vlanrs_vlan_bytes_total",
+        "counter",
+        "Bytes that entered (in) or left (out) the switch in a VLAN.",
+    );
+    for (vlan, c) in vlans {
+        write_in_out(
+            out,
+            "vlanrs_vlan_bytes_total",
+            "vlan",
+            *vlan,
+            c.bytes_in,
+            c.bytes_out,
+        );
+    }
+}
+
+/// Writes one `direction="in"` and one `direction="out"` sample of `name`
+/// for the series labelled `label="{id}"`.
+fn write_in_out(
+    out: &mut String,
+    name: &str,
+    label: &str,
+    id: impl std::fmt::Display,
+    value_in: u64,
+    value_out: u64,
+) {
+    let _ = writeln!(out, r#"{name}{{{label}="{id}",direction="in"}} {value_in}"#);
+    let _ = writeln!(
+        out,
+        r#"{name}{{{label}="{id}",direction="out"}} {value_out}"#
+    );
+}
+
+fn metric_header(out: &mut String, name: &str, kind: &str, help: &str) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
 }
