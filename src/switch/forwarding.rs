@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 
 pub const BROADCAST: [u8; 6] = [0xFF; 6];
 
+/// 802.1Q VID 0: a "priority-tagged" frame — the tag carries a PCP but
+/// no VLAN membership.
+const PRIORITY_TAG_VID: u16 = 0;
+
 /// The I/G bit is the least-significant bit of a MAC address's first octet.
 /// Set, it marks a multicast/broadcast (group) address — never valid as a
 /// frame's source, so a forged one must not be learned.
@@ -327,6 +331,11 @@ impl Switch {
     /// silently accepting one — a tag there means the two ends disagree
     /// about what kind of link this is.
     ///
+    /// A priority-tagged frame (VID 0) carries only a PCP, not a VLAN, so
+    /// per 802.1Q it's classified exactly like an untagged one: to the
+    /// access VLAN, or to a trunk's native VLAN. Its PCP still survives
+    /// onto a tagged trunk egress (see `encode_for_egress`).
+    ///
     /// Whether `port` is loop-guard-blocked is `forward`'s concern, not
     /// this one — checked once, up front, before this is ever called.
     fn ingress_vlan(&self, port: PortId, frame: &EthernetFrame) -> Result<Vlan, SwitchError> {
@@ -334,7 +343,8 @@ impl Switch {
             .ports
             .get(&port)
             .ok_or(SwitchError::UnknownPort(port))?;
-        match (&entry.mode, &frame.tag) {
+        let vlan_tag = frame.tag.filter(|tag| tag.vid != PRIORITY_TAG_VID);
+        match (&entry.mode, &vlan_tag) {
             (PortMode::Access { .. }, Some(_)) => {
                 Err(SwitchError::TaggedFrameOnAccessPort { port })
             }
