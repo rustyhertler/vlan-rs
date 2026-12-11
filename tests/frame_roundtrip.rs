@@ -109,7 +109,7 @@ fn rejects_ambiguous_untagged_ethertype() {
         frame.write_into(&mut bytes),
         Err(WriteError::AmbiguousUntaggedEtherType)
     );
-    assert!(bytes.is_empty());
+    assert_eq!(bytes, Vec::<u8>::new());
 }
 
 #[test]

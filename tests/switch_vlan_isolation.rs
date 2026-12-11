@@ -117,7 +117,7 @@ fn drops_when_destination_learned_on_ingress_port() {
     let deliveries = switch
         .forward(PORT1, &frame(HOST_A, HOST_A), now())
         .unwrap();
-    assert!(deliveries.is_empty());
+    assert_eq!(deliveries, []);
 }
 
 #[test]
@@ -178,7 +178,7 @@ fn removed_port_is_unknown_and_drops_out_of_flooding() {
     let deliveries = switch
         .forward(PORT2, &frame(BROADCAST, HOST_B), now())
         .unwrap();
-    assert!(deliveries.is_empty());
+    assert_eq!(deliveries, []);
 }
 
 #[test]
@@ -628,7 +628,7 @@ fn a_different_switchs_probe_does_not_block_anything() {
     // gets the probe back to its originator. Only a direct self-loop on
     // one switch is detectable today; see loop_guard's module docs.
     let deliveries = switch.forward(PORT1, &parsed, now()).unwrap();
-    assert!(deliveries.is_empty());
+    assert_eq!(deliveries, []);
     assert!(!switch.is_blocked(PORT1));
 }
 
@@ -646,7 +646,7 @@ fn a_zero_padded_probe_is_still_recognized() {
     let parsed = EthernetFrame::parse(&padded).unwrap();
 
     let deliveries = switch.forward(PORT1, &parsed, now()).unwrap();
-    assert!(deliveries.is_empty());
+    assert_eq!(deliveries, []);
     assert!(switch.is_blocked(PORT1));
 }
 
