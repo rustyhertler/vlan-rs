@@ -21,7 +21,7 @@ Dst MAC (6) | Src MAC (6) | TPID 0x8100 (2) | PCP(3) DEI(1) VID(12) (2) | EtherT
 | TPID  | 2 bytes | Fixed `0x8100` for 802.1Q |
 | PCP   | 3 bits  | Priority code point — round-tripped only, not enforced |
 | DEI   | 1 bit   | Drop eligible indicator — round-tripped only |
-| VID   | 12 bits | VLAN ID, 1–4094 valid; 0 and 4095 reserved |
+| VID   | 12 bits | VLAN ID, 1–4094 valid; 4095 reserved; 0 = priority-tagged, classified like an untagged frame (its PCP is kept) |
 
 `src/frame/` parses and builds this by hand (`EthernetFrame`, `Dot1qTag`),
 deliberately not delegated to a crate: `etherparse` is pulled in only as a
@@ -68,7 +68,8 @@ tests).
   (one untagged VLAN) or `PortMode::Trunk` (a tagged `allowed` set plus an
   optional untagged `native` VLAN). A tagged frame on an access port, or an
   untagged frame on a trunk with no native VLAN, is a protocol violation,
-  not silently accepted.
+  not silently accepted. A priority-tagged frame (VID 0) counts as
+  untagged for this, per 802.1Q.
 - **Forward/flood/learn** (`Switch::forward`) — resolves the ingress VLAN,
   learns the source, then unicasts to a known destination or floods
   within that VLAN, excluding the ingress port and any loop-guard-blocked

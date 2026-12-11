@@ -349,6 +349,76 @@ fn access_port_rejects_a_tagged_frame() {
     assert_eq!(err, SwitchError::TaggedFrameOnAccessPort { port: ACCESS10 });
 }
 
+fn priority_tagged_frame(dst: [u8; 6], src: [u8; 6], pcp: u8) -> EthernetFrame<'static> {
+    EthernetFrame {
+        dst,
+        src,
+        tag: Some(Dot1qTag {
+            pcp,
+            dei: false,
+            vid: 0,
+        }),
+        ethertype: 0x0800,
+        payload: &[],
+    }
+}
+
+#[test]
+fn access_port_accepts_a_priority_tagged_frame_as_its_own_vlan() {
+    let mut switch = two_vlans();
+    let deliveries = switch
+        .forward(PORT1, &priority_tagged_frame(BROADCAST, HOST_A, 5), now())
+        .unwrap();
+    assert_eq!(ports_of(&deliveries), vec![PORT2]);
+    let out = EthernetFrame::parse(&deliveries[0].bytes).unwrap();
+    assert_eq!(out.tag, None, "access egress is untagged");
+}
+
+#[test]
+fn trunk_classifies_a_priority_tagged_frame_to_its_native_vlan() {
+    let mut switch = Switch::new();
+    switch.add_port(TRUNK, PortMode::trunk(Some(10), [20]).unwrap());
+    switch.add_port(ACCESS10, PortMode::access(10).unwrap());
+    switch.add_port(ACCESS20, PortMode::access(20).unwrap());
+
+    let deliveries = switch
+        .forward(TRUNK, &priority_tagged_frame(BROADCAST, HOST_A, 3), now())
+        .unwrap();
+    assert_eq!(ports_of(&deliveries), vec![ACCESS10]);
+}
+
+#[test]
+fn trunk_without_native_rejects_a_priority_tagged_frame_like_an_untagged_one() {
+    let mut switch = Switch::new();
+    switch.add_port(TRUNK, PortMode::trunk(None, [10, 20]).unwrap());
+
+    let err = switch
+        .forward(TRUNK, &priority_tagged_frame(BROADCAST, HOST_A, 3), now())
+        .unwrap_err();
+    assert_eq!(
+        err,
+        SwitchError::UntaggedFrameOnTrunkWithoutNative { port: TRUNK }
+    );
+}
+
+#[test]
+fn a_priority_tagged_frames_pcp_survives_onto_a_tagged_trunk_egress() {
+    let mut switch = Switch::new();
+    switch.add_port(ACCESS20, PortMode::access(20).unwrap());
+    switch.add_port(TRUNK, PortMode::trunk(Some(10), [10, 20]).unwrap());
+
+    let deliveries = switch
+        .forward(
+            ACCESS20,
+            &priority_tagged_frame(BROADCAST, HOST_C, 5),
+            now(),
+        )
+        .unwrap();
+    let delivery = deliveries.iter().find(|d| d.port == TRUNK).unwrap();
+    let tag = EthernetFrame::parse(&delivery.bytes).unwrap().tag.unwrap();
+    assert_eq!((tag.vid, tag.pcp), (20, 5));
+}
+
 #[test]
 fn trunk_still_isolates_vlans() {
     let mut switch = Switch::new();
