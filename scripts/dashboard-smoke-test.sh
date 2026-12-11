@@ -133,4 +133,14 @@ if [ "$nonzero_count" -lt 2 ]; then
   exit 1
 fi
 
-echo "PASS: dashboard served real counters (frames_out: $frames_out_values) across a real TAP-backed ping"
+echo "--- asserting /metrics reports the same traffic in Prometheus format ---"
+metrics="$(curl -s "http://$DASHBOARD_ADDR/metrics")"
+metrics_out_values="$(grep -o '^vlanrs_port_frames_total{port="[0-9]*",direction="out"} [0-9]*' <<<"$metrics" | awk '{print $2}')"
+metrics_nonzero="$(grep -c -v '^0$' <<<"$metrics_out_values" || true)"
+if [ "$metrics_nonzero" -lt 2 ]; then
+  echo "FAIL: expected /metrics to show frames out > 0 on both ports, got: $metrics_out_values" >&2
+  echo "$metrics" >&2
+  exit 1
+fi
+
+echo "PASS: dashboard served real counters (frames_out: $frames_out_values) across a real TAP-backed ping, and /metrics agrees"

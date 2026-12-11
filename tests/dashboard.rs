@@ -5,7 +5,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
-use vlan_rs::dashboard::{render_counters_json, serve};
+use vlan_rs::dashboard::{
+    Snapshot, render, render_counters_json, render_prometheus_metrics, serve,
+};
 use vlan_rs::frame::EthernetFrame;
 use vlan_rs::switch::{BROADCAST, PortId, PortMode, Switch};
 
@@ -117,11 +119,12 @@ fn ports_and_vlans_are_sorted_by_id() {
 async fn spawn_dashboard(switch: Switch) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let (counters_tx, mut counters_rx) = mpsc::unbounded_channel::<oneshot::Sender<String>>();
+    let (counters_tx, mut counters_rx) =
+        mpsc::unbounded_channel::<(Snapshot, oneshot::Sender<String>)>();
     tokio::spawn(serve(listener, counters_tx));
     tokio::spawn(async move {
-        while let Some(reply_tx) = counters_rx.recv().await {
-            let _ = reply_tx.send(render_counters_json(&switch));
+        while let Some((snapshot, reply_tx)) = counters_rx.recv().await {
+            let _ = reply_tx.send(render(snapshot, &switch));
         }
     });
     addr
@@ -252,4 +255,83 @@ async fn futures_join_all(
         out.push(handle.await.unwrap());
     }
     out
+}
+
+// --- /metrics: Prometheus text format ---
+
+#[test]
+fn renders_prometheus_metrics_for_ports_and_vlans() {
+    let mut switch = Switch::new();
+    switch.add_port(PORT1, PortMode::access(10).unwrap());
+    switch.add_port(PORT2, PortMode::trunk(Some(10), [20]).unwrap());
+    switch
+        .forward(PORT1, &frame(BROADCAST, HOST_A), Instant::now())
+        .unwrap();
+
+    let text = render_prometheus_metrics(&switch);
+
+    assert!(text.contains("# TYPE vlanrs_port_frames_total counter\n"));
+    assert!(text.contains("vlanrs_port_frames_total{port=\"1\",direction=\"in\"} 1\n"));
+    assert!(text.contains("vlanrs_port_frames_total{port=\"2\",direction=\"out\"} 1\n"));
+    assert!(text.contains("vlanrs_port_bytes_total{port=\"1\",direction=\"in\"} 60\n"));
+    assert!(text.contains("vlanrs_port_drops_total{port=\"1\"} 0\n"));
+    assert!(text.contains("vlanrs_port_blocked{port=\"1\"} 0\n"));
+    assert!(text.contains("vlanrs_port_info{port=\"1\",mode=\"access\",vlan=\"10\"} 1\n"));
+    assert!(text.contains("vlanrs_port_info{port=\"2\",mode=\"trunk\",native_vlan=\"10\"} 1\n"));
+    assert!(text.contains("vlanrs_vlan_frames_total{vlan=\"10\",direction=\"in\"} 1\n"));
+    assert!(text.contains("vlanrs_vlan_bytes_total{vlan=\"10\",direction=\"out\"} 60\n"));
+}
+
+#[test]
+fn every_prometheus_sample_line_is_well_formed() {
+    let mut switch = Switch::new();
+    switch.add_port(PORT1, PortMode::access(10).unwrap());
+    switch.add_port(PORT2, PortMode::trunk(None, [10]).unwrap());
+    switch.block_port(PORT2);
+    let text = render_prometheus_metrics(&switch);
+
+    assert!(text.ends_with('\n'));
+    for line in text.lines() {
+        if line.starts_with('#') {
+            assert!(
+                line.starts_with("# HELP vlanrs_") || line.starts_with("# TYPE vlanrs_"),
+                "{line}"
+            );
+            continue;
+        }
+        let (series, value) = line.rsplit_once(' ').unwrap();
+        assert!(
+            series.starts_with("vlanrs_") && series.ends_with('}'),
+            "{line}"
+        );
+        value.parse::<u64>().unwrap();
+    }
+    assert!(text.contains("vlanrs_port_blocked{port=\"2\"} 1\n"));
+    assert!(text.contains("vlanrs_port_info{port=\"2\",mode=\"trunk\",native_vlan=\"\"} 1\n"));
+}
+
+#[test]
+fn render_dispatches_on_the_requested_snapshot() {
+    let switch = Switch::new();
+    assert_eq!(
+        render(Snapshot::CountersJson, &switch),
+        render_counters_json(&switch)
+    );
+    assert_eq!(
+        render(Snapshot::PrometheusMetrics, &switch),
+        render_prometheus_metrics(&switch)
+    );
+}
+
+#[tokio::test]
+async fn serves_prometheus_metrics_over_the_wire() {
+    let mut switch = Switch::new();
+    switch.add_port(PORT1, PortMode::access(10).unwrap());
+    let addr = spawn_dashboard(switch).await;
+
+    let resp = request(addr, "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n").await;
+
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(resp.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"));
+    assert!(resp.contains("vlanrs_port_info{port=\"1\",mode=\"access\",vlan=\"10\"} 1\n"));
 }

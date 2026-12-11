@@ -33,7 +33,8 @@ Two ways to specify ports:
 
 Add `--dashboard <bind-addr>` (before the port specs or `--config`) for a live, auto-refreshing HTML view of the
 same counters plus each port's mode, e.g. `vlan-rs --dashboard 127.0.0.1:8080 tap0:10`, then open
-`http://127.0.0.1:8080/` or `curl http://127.0.0.1:8080/api/counters`. No auth — same trust model as `SIGUSR1`
+`http://127.0.0.1:8080/` or `curl http://127.0.0.1:8080/api/counters`. The same counters are served in
+Prometheus text format at `/metrics`, ready for a Prometheus scrape job. No auth — same trust model as `SIGUSR1`
 (anyone who can already signal the process can already dump these counters), so don't bind beyond `127.0.0.1` on
 an untrusted network.
 
