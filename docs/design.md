@@ -82,6 +82,15 @@ creation needs `CAP_NET_ADMIN`; `sudo setcap cap_net_admin+ep
 target/debug/vlan-rs` once means the switch binary itself never runs as
 root.
 
+Both directions are bounded: each port's outbound queue holds 256 frames
+and the shared ingress queue into the forwarding loop holds 1024, and a
+full queue tail-drops rather than buffering without limit. Readers reuse
+one receive buffer and queue each frame at its real size. Per-frame
+errors (malformed frames, VLAN policy drops, full queues) are
+rate-limited (`src/log_limit.rs`): the first of each kind per port logs in
+full, and repeats within the same second fold into one summary line, so a
+storm of bad frames can't slow forwarding down through stderr.
+
 Topology comes from either inline CLI args (`<tap-name>:<vlan-id>` /
 `<tap-name>:trunk:<native-or-->:<allowed-csv>`) or a TOML file
 (`--config <path.toml>`). `SIGHUP` reloads the TOML file — a full

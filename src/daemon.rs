@@ -7,20 +7,34 @@ use std::time::{Duration, Instant};
 
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::config::Config;
 use crate::dashboard;
 use crate::frame::EthernetFrame;
-use crate::io::TapPort;
-use crate::switch::{Delivery, PortId, PortMode, Switch, Vlan};
+use crate::io::{MAX_FRAME_LEN, TapPort};
+use crate::log_limit::LogLimiter;
+use crate::switch::{Delivery, PortId, PortMode, Switch, SwitchError, Vlan};
 
 /// How many not-yet-written frames a port's outbound queue can hold before
 /// new ones are dropped. Bounded on purpose: an `unbounded_channel` here
 /// would let one stalled peer grow memory without limit; a real switch's
 /// answer to a full egress queue is tail-drop, not unbounded buffering.
 const OUTBOUND_QUEUE_DEPTH: usize = 256;
+
+/// How many received-but-not-yet-forwarded frames, across every port,
+/// can wait for the forwarding loop before readers start dropping new
+/// ones. Bounded for the same reason [`OUTBOUND_QUEUE_DEPTH`] is: if the
+/// forwarding loop falls behind (a flood, a storm), an unbounded queue
+/// would turn that into unbounded memory growth instead of tail-drop.
+const INGRESS_QUEUE_DEPTH: usize = 1024;
+
+/// How often rate-limited per-frame log lines (see [`LogLimiter`]) are
+/// summarized — at most one line per kind of event per port per interval,
+/// plus one summary line counting the rest.
+const LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long a learned MAC entry survives without being relearned — matches
 /// the ~300s default most real switches use.
@@ -165,7 +179,7 @@ fn spawn_port(
     name: &str,
     mode: PortMode,
     switch: &mut Switch,
-    event_tx: mpsc::UnboundedSender<(PortId, PortEvent)>,
+    event_tx: mpsc::Sender<(PortId, PortEvent)>,
 ) -> io::Result<PortHandle> {
     let mode_desc = describe(&mode);
     let tap = Arc::new(TapPort::open(name)?);
@@ -188,23 +202,47 @@ fn spawn_port(
     // Reader task: every frame this port sees goes into the shared queue
     // the forwarding loop drains; a closed or errored device sends one
     // `Down` event so the forwarding loop can excise the port.
+    //
+    // One receive buffer is reused for the life of the task, and each
+    // frame is copied out at its real size — so a queued frame costs its
+    // own length, not MAX_FRAME_LEN. The queue is bounded: when it's full,
+    // new frames are tail-dropped here (with rate-limited logging) rather
+    // than buffered without limit. `Down` is never dropped — it waits for
+    // room instead, since losing it would leave a dead port registered.
     let reader_tap = Arc::clone(&tap);
     let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; MAX_FRAME_LEN];
+        let mut drop_log = LogLimiter::default();
+        let mut window_start = Instant::now();
         loop {
-            match reader_tap.recv().await {
-                Ok(bytes) if bytes.is_empty() => {
+            match reader_tap.recv_into(&mut buf).await {
+                Ok(0) => {
                     eprintln!("{port:?}: device closed");
-                    let _ = event_tx.send((port, PortEvent::Down));
+                    let _ = event_tx.send((port, PortEvent::Down)).await;
                     break;
                 }
-                Ok(bytes) => {
-                    if event_tx.send((port, PortEvent::Frame(bytes))).is_err() {
-                        break;
+                Ok(n) => {
+                    match event_tx.try_send((port, PortEvent::Frame(buf[..n].to_vec()))) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(_)) => {
+                            if let Some(line) = drop_log.note(port, "ingress queue full", || {
+                                "ingress queue full, dropping frame".to_owned()
+                            }) {
+                                eprintln!("{line}");
+                            }
+                        }
+                        Err(TrySendError::Closed(_)) => break,
+                    }
+                    if window_start.elapsed() >= LOG_FLUSH_INTERVAL {
+                        for line in drop_log.flush() {
+                            eprintln!("{line}");
+                        }
+                        window_start = Instant::now();
                     }
                 }
                 Err(e) => {
                     eprintln!("{port:?}: recv error: {e}");
-                    let _ = event_tx.send((port, PortEvent::Down));
+                    let _ = event_tx.send((port, PortEvent::Down)).await;
                     break;
                 }
             }
@@ -233,15 +271,38 @@ async fn teardown_port(handle: PortHandle) {
 }
 
 /// Sends `bytes` to `port`'s outbound queue if it's still running.
-/// Silently drops (with a log line) if the queue is full or the port is
-/// gone — there's no delivery guarantee to build on top of here, only
-/// best-effort.
-fn deliver(handles: &HashMap<PortId, PortHandle>, port: PortId, bytes: Vec<u8>) {
+/// Drops (with a rate-limited log line) if the queue is full, and
+/// silently if the port is gone — there's no delivery guarantee to build
+/// on top of here, only best-effort.
+fn deliver(
+    handles: &HashMap<PortId, PortHandle>,
+    log: &mut LogLimiter,
+    port: PortId,
+    bytes: Vec<u8>,
+) {
     let Some(handle) = handles.get(&port) else {
         return;
     };
-    if handle.writer_tx.try_send(bytes).is_err() {
-        eprintln!("{port:?}: outbound queue full, dropping frame");
+    if handle.writer_tx.try_send(bytes).is_err()
+        && let Some(line) = log.note(port, "outbound queue full", || {
+            "outbound queue full, dropping frame".to_owned()
+        })
+    {
+        eprintln!("{line}");
+    }
+}
+
+/// A short, fixed name for each [`SwitchError`] variant — the key
+/// [`LogLimiter`] groups repeats by, so one storm of, say, tagged frames
+/// on an access port doesn't hide a different kind of error on the same
+/// port.
+fn error_kind(e: SwitchError) -> &'static str {
+    match e {
+        SwitchError::UnknownPort(_) => "unknown port",
+        SwitchError::VlanNotAllowedOnTrunk { .. } => "VLAN not allowed on trunk",
+        SwitchError::UntaggedFrameOnTrunkWithoutNative { .. } => "untagged frame on trunk",
+        SwitchError::TaggedFrameOnAccessPort { .. } => "tagged frame on access port",
+        SwitchError::PortBlocked(_) => "frame on blocked port",
     }
 }
 
@@ -296,7 +357,8 @@ pub async fn run(
 ) -> io::Result<()> {
     let mut switch = Switch::new();
     let mut handles: HashMap<PortId, PortHandle> = HashMap::new();
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<(PortId, PortEvent)>();
+    let (event_tx, mut event_rx) = mpsc::channel::<(PortId, PortEvent)>(INGRESS_QUEUE_DEPTH);
+    let mut frame_log = LogLimiter::default();
     let mut port_ids = PortIdAllocator::default();
 
     for (name, mode) in specs {
@@ -311,6 +373,8 @@ pub async fn run(
     age_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut loop_probe = tokio::time::interval(LOOP_PROBE_INTERVAL);
     loop_probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut log_flush = tokio::time::interval(LOG_FLUSH_INTERVAL);
+    log_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let (counters_tx, mut counters_rx) = mpsc::unbounded_channel::<oneshot::Sender<String>>();
     if let Some(addr) = dashboard_addr {
@@ -340,7 +404,7 @@ pub async fn run(
                     // stalled loop is worse than a redundant check.
                     continue;
                 };
-                handle_frame_event(&mut switch, &mut handles, ingress, event);
+                handle_frame_event(&mut switch, &mut handles, &mut frame_log, ingress, event);
             }
             _ = sighup.recv() => {
                 reload(&mut switch, &mut handles, reload_path.as_ref(), &event_tx, &mut port_ids).await;
@@ -352,6 +416,11 @@ pub async fn run(
                 let evicted = switch.age_out(MAC_MAX_AGE, Instant::now());
                 if evicted > 0 {
                     eprintln!("aged out {evicted} stale MAC table entr{}", if evicted == 1 { "y" } else { "ies" });
+                }
+            }
+            _ = log_flush.tick() => {
+                for line in frame_log.flush() {
+                    eprintln!("{line}");
                 }
             }
             _ = loop_probe.tick() => {
@@ -385,8 +454,8 @@ pub async fn run(
 /// even across a `SIGHUP` reload. `reload`'s `abort()` on a port's old
 /// tasks takes effect at their next yield point, not synchronously — one
 /// more event (worst case, a stale `Down`) can already be past the
-/// now-synchronous `UnboundedSender::send` and sitting in the channel by
-/// the time the task actually stops. Restarting numbering from 0 on every
+/// non-blocking `try_send` and sitting in the channel by the time the
+/// task actually stops. Restarting numbering from 0 on every
 /// reload would let that stale event land on whatever new port reused its
 /// old id; never reusing an id means a stale event's id simply isn't in
 /// `handles` (or `switch`'s ports) any more, so it's ignored exactly like
@@ -409,6 +478,7 @@ impl PortIdAllocator {
 fn handle_frame_event(
     switch: &mut Switch,
     handles: &mut HashMap<PortId, PortHandle>,
+    log: &mut LogLimiter,
     ingress: PortId,
     event: PortEvent,
 ) {
@@ -433,7 +503,11 @@ fn handle_frame_event(
     let decision = match EthernetFrame::parse(&bytes) {
         Ok(frame) => switch.forward(ingress, &frame, Instant::now()),
         Err(e) => {
-            eprintln!("{ingress:?}: dropping malformed frame: {e}");
+            if let Some(line) = log.note(ingress, "malformed frame", || {
+                format!("dropping malformed frame: {e}")
+            }) {
+                eprintln!("{line}");
+            }
             return;
         }
     };
@@ -443,10 +517,14 @@ fn handle_frame_event(
     match decision {
         Ok(deliveries) => {
             for Delivery { port, bytes } in deliveries {
-                deliver(handles, port, bytes);
+                deliver(handles, log, port, bytes);
             }
         }
-        Err(e) => eprintln!("{ingress:?}: {e}"),
+        Err(e) => {
+            if let Some(line) = log.note(ingress, error_kind(e), || e.to_string()) {
+                eprintln!("{line}");
+            }
+        }
     }
 }
 
@@ -454,7 +532,7 @@ async fn reload(
     switch: &mut Switch,
     handles: &mut HashMap<PortId, PortHandle>,
     reload_path: Option<&PathBuf>,
-    event_tx: &mpsc::UnboundedSender<(PortId, PortEvent)>,
+    event_tx: &mpsc::Sender<(PortId, PortEvent)>,
     port_ids: &mut PortIdAllocator,
 ) {
     let Some(path) = reload_path else {

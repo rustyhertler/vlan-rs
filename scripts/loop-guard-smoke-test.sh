@@ -133,6 +133,12 @@ blocked_ports="$(grep -o '^PortId([0-9]*): loop detected' "$LOG_FILE" | sort -u 
 # the log would still be growing.
 log_lines() { wc -l <"$LOG_FILE"; }
 
+# Repeated per-frame errors are rate-limited (src/log_limit.rs): the first
+# of each kind logs at once, and a one-time "N more ... suppressed" summary
+# follows at the next 1s flush. Let that flush land before sampling, so the
+# summary isn't mistaken for ongoing growth.
+sleep 1.5
+
 before="$(log_lines)"
 sleep 2
 after="$(log_lines)"

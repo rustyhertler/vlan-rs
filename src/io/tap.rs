@@ -3,7 +3,7 @@ use tun_rs::{AsyncDevice, DeviceBuilder, Layer};
 
 /// Larger than any real frame a NIC would hand us — generous enough to
 /// cover jumbo frames without needing to tune this against a real MTU yet.
-const MAX_FRAME_LEN: usize = 65536;
+pub const MAX_FRAME_LEN: usize = 65536;
 
 /// A single switch port backed by a real Linux TAP device — Layer 2, so
 /// `recv`/`send` move whole Ethernet frames, 802.1Q tag and all, with no
@@ -37,16 +37,32 @@ impl TapPort {
         self.device.name()
     }
 
-    /// Reads the next raw Ethernet frame off the wire.
+    /// Reads the next raw Ethernet frame off the wire into a freshly
+    /// allocated, exactly-sized `Vec`. Convenient for one-off reads; a
+    /// long-lived reader should use [`TapPort::recv_into`] with a reused
+    /// buffer instead, so each frame doesn't cost a [`MAX_FRAME_LEN`]
+    /// allocation.
     ///
     /// # Errors
     ///
     /// Returns an error if the underlying read fails.
     pub async fn recv(&self) -> io::Result<Vec<u8>> {
         let mut buf = vec![0u8; MAX_FRAME_LEN];
-        let n = self.device.recv(&mut buf).await?;
-        buf.truncate(n);
-        Ok(buf)
+        let n = self.recv_into(&mut buf).await?;
+        // Copy out rather than `truncate`: truncating keeps the full
+        // MAX_FRAME_LEN capacity alive for as long as the frame is queued.
+        Ok(buf[..n].to_vec())
+    }
+
+    /// Reads the next raw Ethernet frame into `buf`, returning its length.
+    /// `buf` should be at least [`MAX_FRAME_LEN`] bytes; a shorter buffer
+    /// may truncate large frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying read fails.
+    pub async fn recv_into(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.device.recv(buf).await
     }
 
     /// Writes a raw Ethernet frame to the wire.
